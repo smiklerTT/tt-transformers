@@ -312,11 +312,13 @@ def _prefill_w3_programs(
     # The BFP8_B program overlaps resident trace buffers in L1, including on performance layer 31.
     if weight_dtype != ttnn.bfloat4_b:
         return {}
-    # Four 512-row chunks share W3. Seven tiles per worker fit all 64 fused row tiles in ten worker rows.
+    # All 512-row chunks share W3. At 2K, seven tiles per worker fit 64 row tiles in ten worker rows.
+    # At 4K, use two seven-tile blocks per worker to keep the same L1 footprint with traces resident.
+    common = dict(k=4096, n=hidden_dim, grid_size=(12, 10), in0_block_w=8, fuse_batch=True)
     return {
-        (1, 4, 512, 4096): _matmul_config(
-            m=2048, k=4096, n=hidden_dim, grid_size=(12, 10), in0_block_w=8, out_subblock_h=7, fuse_batch=True
-        )
+        (1, 2, 512, 4096): _matmul_config(m=1024, out_subblock_h=2, **common),
+        (1, 4, 512, 4096): _matmul_config(m=2048, out_subblock_h=7, **common),
+        (1, 8, 512, 4096): _matmul_config(m=4096, per_core_m=14, out_block_h=7, out_subblock_h=7, **common),
     }
 
 

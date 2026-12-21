@@ -113,7 +113,10 @@ def test_wormhole_profile_preserves_existing_semantics(device_name, model_name, 
 
 @pytest.mark.host
 @pytest.mark.model
-def test_p150_fuses_only_the_2k_w3_prefill():
+@pytest.mark.parametrize(
+    "chunks,per_core_m,block_h,subblock", [(2, 4, 4, (2, 2)), (4, 7, 7, (7, 1)), (8, 14, 7, (7, 1))]
+)
+def test_p150_fuses_only_supported_w3_prefill_shapes(chunks, per_core_m, block_h, subblock):
     profile = _resolve_llama31_8b_architecture_profile(
         arch=ttnn.device.Arch.BLACKHOLE,
         cluster_type=ttnn.cluster.ClusterType.P150_X4,
@@ -134,16 +137,19 @@ def test_p150_fuses_only_the_2k_w3_prefill():
         prefill_w3_by_shape=programs,
         decode_w1_w3_prg_config=decode,
     )
-    x = SimpleNamespace(shape=(1, 4, 512, 4096), dtype=ttnn.bfloat16)
-    w1, w3 = cfg.prefill_w1_w3_programs(2048, x)
+    x = SimpleNamespace(shape=(1, chunks, 512, 4096), dtype=ttnn.bfloat16)
+    w1, w3 = cfg.prefill_w1_w3_programs(chunks * 512, x)
     assert w1 is shared
     assert w3.fuse_batch and not w3.transpose_mcast
     assert w3.compute_with_storage_grid_size == ttnn.CoreCoord(12, 10)
-    assert (w3.per_core_M, w3.per_core_N, w3.in0_block_w) == (7, 38, 8)
-    assert (w3.out_block_h, w3.out_block_w) == (7, 38)
-    assert (w3.out_subblock_h, w3.out_subblock_w) == (7, 1)
-    assert cfg.prefill_w1_w3_programs(2048, SimpleNamespace(shape=x.shape, dtype=ttnn.bfloat8_b)) == (shared, shared)
-    for chunks in (1, 2, 8):
+    assert (w3.per_core_M, w3.per_core_N, w3.in0_block_w) == (per_core_m, 38, 8)
+    assert (w3.out_block_h, w3.out_block_w) == (block_h, 38)
+    assert (w3.out_subblock_h, w3.out_subblock_w) == subblock
+    assert cfg.prefill_w1_w3_programs(chunks * 512, SimpleNamespace(shape=x.shape, dtype=ttnn.bfloat8_b)) == (
+        shared,
+        shared,
+    )
+    for chunks in (1, 3, 6, 16):
         x.shape = (1, chunks, 512, 4096)
         assert cfg.prefill_w1_w3_programs(chunks * 512, x) == (shared, shared)
     assert cfg.decode_w1_w3_prg_config is decode

@@ -576,6 +576,7 @@ def _matmul_config(
     per_core_m: int = None,
     per_core_n: int = None,
     out_subblock_h: int = 1,
+    out_block_h: int | None = None,
 ) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
     """Create multicast matmul program config."""
     if per_core_m is None:
@@ -593,6 +594,8 @@ def _matmul_config(
         in0_block_w=in0_block_w,
         out_subblock_h=out_subblock_h,
         out_subblock_w=out_subblock_w,
+        out_block_h=per_core_m if out_block_h is None else out_block_h,
+        out_block_w=per_core_n,
         per_core_M=per_core_m,
         per_core_N=per_core_n,
         transpose_mcast=False,
