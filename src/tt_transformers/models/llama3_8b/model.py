@@ -40,7 +40,7 @@ from tt_transformers.modules.embedding.embedding_1d import Embedding1D, Embeddin
 from tt_transformers.modules.lazy_weight import LazyWeight as CommonLazyWeight
 from tt_transformers.modules.lightweightmodule import LightweightModule
 from tt_transformers.modules.lm_head.lm_head_1d import LMHead1D, LMHead1DConfig, _compute_kernel_config_hifi2
-from tt_transformers.modules.mlp.mlp_1d import MLP1D, MLP1DConfig, _create_dram_sharded_mem_config
+from tt_transformers.modules.mlp.mlp_1d import MLP1D, MLP1DConfig, _create_dram_sharded_mem_config, _matmul_config
 from tt_transformers.modules.rmsnorm.rmsnorm_1d import SHARD_HEIGHT, RMSNorm1D, RMSNorm1DConfig
 from tt_transformers.modules.rope.rope_1d import Rope1DConfig, RotarySetup1D
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D, Sampling1DConfig
@@ -251,6 +251,7 @@ class _Llama31_8BArchitectureProfile:
     enable_minimal_qkv: bool
     enable_minimal_ff2: bool
     lm_head_max_columns_per_device: int | None
+    enable_fused_w3: bool = False
 
 
 def _resolve_llama31_8b_architecture_profile(
@@ -291,6 +292,7 @@ def _resolve_llama31_8b_architecture_profile(
             attention_decode_transformation_core_grid=ttnn.CoreCoord(8, 8),
             enable_minimal_qkv=True,
             enable_minimal_ff2=True,
+            enable_fused_w3=device_name == "P150" and dram_grid_width == 8 and model_name == "Llama-3.1-8B-Instruct",
             lm_head_max_columns_per_device={
                 "P100": 16032,
                 "P150": 16032,
@@ -300,6 +302,22 @@ def _resolve_llama31_8b_architecture_profile(
             }.get(device_name),
         )
     raise ValueError(f"Unsupported Llama 3.1 8B architecture: {arch}")
+
+
+def _prefill_w3_programs(
+    profile: _Llama31_8BArchitectureProfile, compute_grid: ttnn.CoreCoord, hidden_dim: int, weight_dtype: ttnn.DataType
+):
+    if not profile.enable_fused_w3 or (compute_grid.x, compute_grid.y) != (12, 10) or hidden_dim != 14336:
+        return {}
+    # The BFP8_B program overlaps resident trace buffers in L1, including on performance layer 31.
+    if weight_dtype != ttnn.bfloat4_b:
+        return {}
+    # Four 512-row chunks share W3. Seven tiles per worker fit all 64 fused row tiles in ten worker rows.
+    return {
+        (1, 4, 512, 4096): _matmul_config(
+            m=2048, k=4096, n=hidden_dim, grid_size=(12, 10), in0_block_w=8, out_subblock_h=7, fuse_batch=True
+        )
+    }
 
 
 def _use_distributed_prefill_rmsnorm(
@@ -1592,6 +1610,8 @@ def build_llama3_transformer_1d_config(
             transformation_mat_prefill=transformation_mats.get("prefill"),
         )
 
+    mlp_compute_grid = mesh_device.compute_with_storage_grid_size()
+
     def make_mlp_config(layer_num: int) -> MLP1DConfig:
         state_dict_prefix = get_state_dict_prefix("MLP", layer_num)
         ff1_3_dtype = get_tensor_dtype(layer_num, "ff1_ff3")
@@ -1675,6 +1695,11 @@ def build_llama3_transformer_1d_config(
             prefill_len_cutoff=architecture_profile.mlp_prefill_len_cutoff,
             prefill_dram_shard_grid_width=architecture_profile.mlp_prefill_dram_shard_grid_width,
             prefill_ff1_ff3_grid=architecture_profile.mlp_prefill_ff1_ff3_grid,
+            prefill_w3_by_shape=(
+                _prefill_w3_programs(architecture_profile, mlp_compute_grid, hidden_dim, ff1_3_dtype)
+                if optimizations in (None, "performance")
+                else None
+            ),
             prefill_ff2_grid=architecture_profile.mlp_prefill_ff2_grid,
             prefill_w2_minimal_matmul=architecture_profile.enable_minimal_ff2,
         )

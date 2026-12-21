@@ -126,6 +126,14 @@ class MLP1DConfig:
     prefill_ff1_ff3_grid: tuple[int, int] | None = None
     prefill_ff2_grid: tuple[int, int] | None = None
 
+    prefill_w3_by_shape: dict[tuple[int, ...], ttnn.MatmulMultiCoreReuseMultiCastProgramConfig] | None = None
+
+    def prefill_w1_w3_programs(self, seq_len: int, x: ttnn.Tensor):
+        shared = self.prefill_w1_w3_prg_config(seq_len)
+        if self.prefill_w3_by_shape and x.dtype == ttnn.bfloat16:
+            return shared, self.prefill_w3_by_shape.get(tuple(x.shape), shared)
+        return shared, shared
+
     def use_minimal_w2_matmul(self, seq_len: int) -> bool:
         """Whether the W2 down-proj prefill matmul should use minimal_matmul.
 
@@ -140,6 +148,7 @@ class MLP1DConfig:
         # prefill_w2_minimal_matmul_config is only materialized when the minimal-matmul opt-in is set.
         optional = {
             "activation_dtype",
+            "prefill_w3_by_shape",
             "prefill_w2_minimal_matmul_config",
         }
         # topology: None for single_device (CCL not needed)
@@ -327,7 +336,7 @@ class MLP1D(LightweightModule):
             x = ttnn.reshape(x, [1, seq_len // cfg.prefill_len_cutoff, cfg.prefill_len_cutoff, -1])
 
         # Seq_len-dependent: get program configs by calling methods on config
-        pc_w1_w3 = cfg.prefill_w1_w3_prg_config(seq_len)
+        pc_w1, pc_w3 = cfg.prefill_w1_w3_programs(seq_len, x)
         pc_w2 = cfg.prefill_w2_prg_config(seq_len)
 
         # --- STAGE 1: W1/W3 Linear (DRAM) ---
@@ -337,7 +346,7 @@ class MLP1D(LightweightModule):
             dtype=cfg.linear_dtype,
             core_grid=None,
             compute_kernel_config=cfg.ff1_3_compute_kernel_cfg,
-            program_config=pc_w1_w3,
+            program_config=pc_w1,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         w3_out = ttnn.linear(
@@ -346,7 +355,7 @@ class MLP1D(LightweightModule):
             dtype=cfg.linear_dtype,
             core_grid=None,
             compute_kernel_config=cfg.ff1_3_compute_kernel_cfg,
-            program_config=pc_w1_w3,
+            program_config=pc_w3,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(x)
@@ -566,6 +575,7 @@ def _matmul_config(
     fused_activation=None,
     per_core_m: int = None,
     per_core_n: int = None,
+    out_subblock_h: int = 1,
 ) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
     """Create multicast matmul program config."""
     if per_core_m is None:
@@ -573,7 +583,6 @@ def _matmul_config(
     if per_core_n is None:
         per_core_n = math.ceil(n / (tile_size * grid_size[0]))
 
-    out_subblock_h = 1
     out_subblock_w = get_out_subblock_w(per_core_n, out_subblock_h)
 
     if in0_block_w is None:
