@@ -18,10 +18,12 @@ from tt_transformers.models.llama3_8b.model import (
     TransformerBlock1D,
     TransformerBlock1DConfig,
     _make_llama31_8b_rope_config,
+    _prefill_w3_programs,
     _resolve_llama31_8b_architecture_profile,
     _use_distributed_prefill_rmsnorm,
     build_llama3_transformer_1d_config,
 )
+from tt_transformers.modules.mlp.mlp_1d import MLP1DConfig
 from tt_transformers.modules.rope.rope_1d import RotarySetup1D
 
 
@@ -111,6 +113,50 @@ def test_wormhole_profile_preserves_existing_semantics(device_name, model_name, 
 
 @pytest.mark.host
 @pytest.mark.model
+@pytest.mark.parametrize(
+    "chunks,per_core_m,block_h,subblock", [(2, 4, 4, (2, 2)), (4, 7, 7, (7, 1)), (8, 14, 7, (7, 1))]
+)
+def test_p150_fuses_only_supported_w3_prefill_shapes(chunks, per_core_m, block_h, subblock):
+    profile = _resolve_llama31_8b_architecture_profile(
+        arch=ttnn.device.Arch.BLACKHOLE,
+        cluster_type=ttnn.cluster.ClusterType.P150_X4,
+        device_name="P150",
+        model_name="Llama-3.1-8B-Instruct",
+        dram_grid_width=8,
+    )
+    grid = ttnn.CoreCoord(12, 10)
+    assert not _prefill_w3_programs(profile, ttnn.CoreCoord(8, 10), 14336, ttnn.bfloat4_b)
+    assert not _prefill_w3_programs(profile, grid, 14336, ttnn.bfloat8_b)
+    programs = _prefill_w3_programs(profile, grid, 14336, ttnn.bfloat4_b)
+    shared, decode = object(), object()
+    cfg = MLP1DConfig(
+        w1=None,
+        w2=None,
+        w3=None,
+        prefill_w1_w3_prg_config=lambda _: shared,
+        prefill_w3_by_shape=programs,
+        decode_w1_w3_prg_config=decode,
+    )
+    x = SimpleNamespace(shape=(1, chunks, 512, 4096), dtype=ttnn.bfloat16)
+    w1, w3 = cfg.prefill_w1_w3_programs(chunks * 512, x)
+    assert w1 is shared
+    assert w3.fuse_batch and not w3.transpose_mcast
+    assert w3.compute_with_storage_grid_size == ttnn.CoreCoord(12, 10)
+    assert (w3.per_core_M, w3.per_core_N, w3.in0_block_w) == (per_core_m, 38, 8)
+    assert (w3.out_block_h, w3.out_block_w) == (block_h, 38)
+    assert (w3.out_subblock_h, w3.out_subblock_w) == subblock
+    assert cfg.prefill_w1_w3_programs(chunks * 512, SimpleNamespace(shape=x.shape, dtype=ttnn.bfloat8_b)) == (
+        shared,
+        shared,
+    )
+    for chunks in (1, 3, 6, 16):
+        x.shape = (1, chunks, 512, 4096)
+        assert cfg.prefill_w1_w3_programs(chunks * 512, x) == (shared, shared)
+    assert cfg.decode_w1_w3_prg_config is decode
+
+
+@pytest.mark.host
+@pytest.mark.model
 def test_blackhole_p150x4_profile_semantic_snapshot():
     profile = _resolve_llama31_8b_architecture_profile(
         arch=ttnn.device.Arch.BLACKHOLE,
@@ -125,6 +171,7 @@ def test_blackhole_p150x4_profile_semantic_snapshot():
     # the sharded embedding; using local RMSNorm would pair those slices with
     # a replicated 4096-element gamma and fail device validation.
     assert profile.rms_distributed_at_dim_4096 is True
+    assert not profile.enable_fused_w3
     assert profile.mlp_prefill_len_cutoff == 512
     assert profile.mlp_prefill_dram_shard_grid_width == 8
     assert profile.mlp_prefill_ff1_ff3_grid == (8, 8)
